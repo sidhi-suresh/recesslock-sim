@@ -33,7 +33,9 @@ the peak force on the tire, and whether the suspension bottomed out.
 | RecessLock math rule | Picks the notch closest to arccos((R - h) / R), where h is how far the wheel can drop |
 | RecessLock best notch | The best of the 4 notches for that pothole (upper limit for a smart controller) |
 
-## Main results (averages, % less force than a normal suspension)
+## Main results vs a rigid suspension (averages, % less force)
+
+See the update below: a rigid baseline overstates the benefit.
 
 | Design | Real car: total hit | Real car: backward hit | Test rig: total hit |
 |---|---|---|---|
@@ -50,6 +52,26 @@ Things to know:
 - Every tilted setting makes the up-down jolt somewhat bigger.
 - Big fixed angles can bottom out the suspension on deep potholes at low speed.
 - Braking is not simulated here. A rough estimate: at 28°, a hard stop would push a real car's front wheel back about 83 mm along the fork and bottom it out. That's why RecessLock locks at 0° while braking.
+
+## Update: compared against a realistic passive suspension
+
+The results above use a normal suspension that is **perfectly rigid front to back**. Real cars aren't:
+rubber bushings let the wheel give backward on a hit (typical stiffness about 300-1000 N/mm at the wheel center).
+The simulator now has an optional fore-aft bushing at the fork mount (`kb`, `cb` columns in sweep mode).
+`scripts/analyze_bushing.py` compares RecessLock and a passive suspension that both have the same bushing.
+
+Real car, 48 potholes, average % less force with RecessLock (best notch) than the passive suspension:
+
+| Bushing stiffness | Passive vs rigid (total hit) | RecessLock: backward hit | RecessLock: total hit | RecessLock: total hit vs best passive geometry (-3/0/+3°) | RecessLock: up-down jolt |
+|---|---|---|---|---|---|
+| 300 N/mm (soft, comfort car) | 47% less | 33% less | 11% less | 6% less | 3% worse |
+| 600 N/mm | 38% less | 38% less | 16% less | 8% less | 8% worse |
+| 1000 N/mm (stiff, sporty car) | 28% less | 47% less | 20% less | 14% less | 16% worse |
+
+**Bottom line:** most of the benefit in the rigid comparison comes from letting the wheel give backward at all,
+which ordinary bushings already do. Against a realistic suspension, RecessLock's extra benefit on the total hit is
+about 6-20%, larger on stiff (sporty) suspensions, with a somewhat bigger up-down jolt and almost no change in tire force.
+Full numbers: `results/averages_vs_realistic_passive.txt`.
 
 ## Check against the earlier simulation
 

@@ -10,3 +10,10 @@ python3 scripts/make_cases.py
 python3 scripts/analyze.py > results/averages.txt
 python3 scripts/make_readable.py
 echo "Done. See results/summary_real_car.csv, results/summary_rig.csv and results/averages.txt"
+# Realistic passive comparison (fore-aft bushing give)
+python3 scripts/make_bushing_cases.py
+if [ -f cases_bush_car.txt ]; then
+  ./recess_sim sweep car 5e-6 < cases_bush_car.txt > results/raw_bushing_real_car.csv
+  ./recess_sim sweep rig 5e-6 < cases_bush_rig.txt > results/raw_bushing_rig.csv
+  python3 scripts/analyze_bushing.py > results/averages_vs_realistic_passive.txt
+fi

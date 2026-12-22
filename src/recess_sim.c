@@ -24,6 +24,7 @@ typedef struct {
     double s_j, s_r, kbs, cbs;
     int rail;
     double g;
+    double kb, cb; /* fore-aft bushing at the fork mount: 0 = rigid */
 } Params;
 
 typedef struct { int n; double px[8], pz[8]; double x_hit; } Road;
@@ -35,7 +36,7 @@ static Params rig_params(void) {
     p.ks = 1100.0; p.cs = 40.0;
     p.fric = 0.9; p.eps = 0.02;
     p.s_j = 0.025; p.s_r = 0.030; p.kbs = 60000.0; p.cbs = 150.0;
-    p.rail = 1; p.g = 9.81;
+    p.rail = 1; p.g = 9.81; p.kb = 0; p.cb = 0;
     return p;
 }
 
@@ -46,7 +47,7 @@ static Params car_params(void) {
     p.ks = 25000.0; p.cs = 1900.0;
     p.fric = 0.9; p.eps = 0.05;
     p.s_j = 0.080; p.s_r = 0.100; p.kbs = 600000.0; p.cbs = 4000.0;
-    p.rail = 0; p.g = 9.81;
+    p.rail = 0; p.g = 9.81; p.kb = 0; p.cb = 0;
     return p;
 }
 
@@ -115,7 +116,7 @@ static void tire_forces(const Params *p, const Road *rd, double wx, double wz, d
     }
 }
 
-typedef struct { double X, Z, s, Xd, Zd, sd, om; } State;
+typedef struct { double X, Z, s, xb, Xd, Zd, sd, xbd, om; } State;
 
 typedef struct {
     double peak_back;     /* largest backward (−x) dynamic frame force on body, N */
@@ -124,9 +125,27 @@ typedef struct {
     double peak_tire;     /* largest total tire force magnitude, N */
     double peak_acc_x;    /* largest body deceleration, m/s^2 */
     double max_s;         /* max jounce along fork, m (relative to static) */
+    double max_xb;        /* max fore-aft bushing deflection, m */
     int bottomed;         /* hit bump stop */
     double v_exit;
 } Result;
+
+static void solve(int n, double A[4][5], double *x) {
+    for (int i = 0; i < n; i++) {
+        int piv = i;
+        for (int r = i + 1; r < n; r++) if (fabs(A[r][i]) > fabs(A[piv][i])) piv = r;
+        if (piv != i) for (int k = 0; k <= n; k++) { double t = A[i][k]; A[i][k] = A[piv][k]; A[piv][k] = t; }
+        for (int r = i + 1; r < n; r++) {
+            double f = A[r][i] / A[i][i];
+            for (int k = i; k <= n; k++) A[r][k] -= f * A[i][k];
+        }
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        double sum = A[i][n];
+        for (int k = i + 1; k < n; k++) sum -= A[i][k] * x[k];
+        x[i] = sum / A[i][i];
+    }
+}
 
 typedef struct { const Params *p; const Road *rd; double ux, uz, d0, N0; } Ctx;
 
@@ -135,52 +154,43 @@ static void deriv(const Ctx *c, const State *y, State *dy, double *Fwb_x, double
                   double *axb)
 {
     const Params *p = c->p;
-    double wx = y->X + y->s * c->ux, wz = y->Z + y->s * c->uz;
-    double wvx = y->Xd + y->sd * c->ux, wvz = y->Zd + y->sd * c->uz;
+    int bush = p->kb > 0;
+    double xb = bush ? y->xb : 0, xbd = bush ? y->xbd : 0;
+    double wx = y->X + xb + y->s * c->ux, wz = y->Z + y->s * c->uz;
+    double wvx = y->Xd + xbd + y->sd * c->ux, wvz = y->Zd + y->sd * c->uz;
     double Ftx, Ftz, tau;
     tire_forces(p, c->rd, wx, wz, wvx, wvz, y->om, &Ftx, &Ftz, &tau);
 
     double Fsp = -p->ks * (y->s + c->d0) - p->cs * y->sd;
     if (y->s > p->s_j) Fsp -= p->kbs * (y->s - p->s_j) + p->cbs * fmax(y->sd, 0);
     if (y->s < -p->s_r) Fsp += p->kbs * (-p->s_r - y->s) - p->cbs * fmin(y->sd, 0);
+    double Fb = bush ? (-p->kb * xb - p->cb * xbd) : 0;
 
-    double Mt = p->ms + p->mu_m, m = p->mu_m, g = p->g;
-    double Qx = Ftx;
-    double Qs = Ftx * c->ux + Ftz * c->uz - m * g * c->uz + Fsp;
-    double Xdd, Zdd = 0, sdd;
-    if (p->rail) {
-        /* [Mt, m ux; m ux, m] [Xdd; sdd] = [Qx; Qs] */
-        double a = Mt, b = m * c->ux, d = m;
-        double det = a * d - b * b;
-        Xdd = (d * Qx - b * Qs) / det;
-        sdd = (a * Qs - b * Qx) / det;
-    } else {
-        double Qz = Ftz - Mt * g;
-        /* M = [Mt 0 m ux; 0 Mt m uz; m ux m uz m] */
-        double A[3][4] = {{Mt, 0, m * c->ux, Qx}, {0, Mt, m * c->uz, Qz}, {m * c->ux, m * c->uz, m, Qs}};
-        for (int i = 0; i < 3; i++) {
-            int piv = i;
-            for (int r = i + 1; r < 3; r++) if (fabs(A[r][i]) > fabs(A[piv][i])) piv = r;
-            if (piv != i) for (int k = 0; k < 4; k++) { double t = A[i][k]; A[i][k] = A[piv][k]; A[piv][k] = t; }
-            for (int r = i + 1; r < 3; r++) {
-                double f = A[r][i] / A[i][i];
-                for (int k = i; k < 4; k++) A[r][k] -= f * A[i][k];
-            }
-        }
-        double xs[3];
-        for (int i = 2; i >= 0; i--) {
-            double sum = A[i][3];
-            for (int k = i + 1; k < 3; k++) sum -= A[i][k] * xs[k];
-            xs[i] = sum / A[i][i];
-        }
-        Xdd = xs[0]; Zdd = xs[1]; sdd = xs[2];
+    double Mt = p->ms + p->mu_m, m = p->mu_m, g = p->g, ux = c->ux, uz = c->uz;
+    double Qx = Ftx, Qz = Ftz - Mt * g, Qb = Ftx + Fb;
+    double Qs = Ftx * ux + Ftz * uz - m * g * uz + Fsp;
+    double Xdd = 0, Zdd = 0, xbdd = 0, sdd = 0;
+    double A[4][5], sol[4];
+    if (p->rail && !bush) {           /* q = (X, s) */
+        double a[4][5] = {{Mt, m * ux, Qx}, {m * ux, m, Qs}};
+        memcpy(A, a, sizeof a); solve(2, A, sol); Xdd = sol[0]; sdd = sol[1];
+    } else if (p->rail && bush) {     /* q = (X, xb, s) */
+        double a[4][5] = {{Mt, m, m * ux, Qx}, {m, m, m * ux, Qb}, {m * ux, m * ux, m, Qs}};
+        memcpy(A, a, sizeof a); solve(3, A, sol); Xdd = sol[0]; xbdd = sol[1]; sdd = sol[2];
+    } else if (!bush) {               /* q = (X, Z, s) */
+        double a[4][5] = {{Mt, 0, m * ux, Qx}, {0, Mt, m * uz, Qz}, {m * ux, m * uz, m, Qs}};
+        memcpy(A, a, sizeof a); solve(3, A, sol); Xdd = sol[0]; Zdd = sol[1]; sdd = sol[2];
+    } else {                          /* q = (X, Z, xb, s) */
+        double a[4][5] = {{Mt, 0, m, m * ux, Qx}, {0, Mt, 0, m * uz, Qz}, {m, 0, m, m * ux, Qb},
+                          {m * ux, m * uz, m * ux, m, Qs}};
+        memcpy(A, a, sizeof a); solve(4, A, sol); Xdd = sol[0]; Zdd = sol[1]; xbdd = sol[2]; sdd = sol[3];
     }
-    dy->X = y->Xd; dy->Z = y->Zd; dy->s = y->sd;
-    dy->Xd = Xdd; dy->Zd = Zdd; dy->sd = sdd;
+    dy->X = y->Xd; dy->Z = y->Zd; dy->s = y->sd; dy->xb = bush ? y->xbd : 0;
+    dy->Xd = Xdd; dy->Zd = Zdd; dy->sd = sdd; dy->xbd = xbdd;
     dy->om = tau / p->Iw;
 
-    /* Force from wheel assembly on body: Ft + wheel gravity − m * wheel accel */
-    double wax = Xdd + sdd * c->ux, waz = Zdd + sdd * c->uz;
+    /* Force from wheel assembly on body: Ft + wheel gravity - m * wheel accel */
+    double wax = Xdd + xbdd + sdd * ux, waz = Zdd + sdd * uz;
     if (Fwb_x) *Fwb_x = Ftx - m * wax;
     if (Fwb_z) *Fwb_z = Ftz - m * g - m * waz;
     if (Ft_mag) *Ft_mag = sqrt(Ftx * Ftx + Ftz * Ftz);
@@ -191,6 +201,7 @@ static void axpy(State *o, const State *a, double h, const State *b) {
     o->X = a->X + h * b->X; o->Z = a->Z + h * b->Z; o->s = a->s + h * b->s;
     o->Xd = a->Xd + h * b->Xd; o->Zd = a->Zd + h * b->Zd; o->sd = a->sd + h * b->sd;
     o->om = a->om + h * b->om;
+    o->xb = a->xb + h * b->xb; o->xbd = a->xbd + h * b->xbd;
 }
 
 static Result run(const Params *p, const Road *rd, double v, double theta_deg, double dt, int verbose)
@@ -205,7 +216,7 @@ static Result run(const Params *p, const Road *rd, double v, double theta_deg, d
     double pen0 = c.N0 / p->kt;
     y.X = rd->px[1] - 5.0 * p->R;   /* start 5 radii before the first feature */
     y.Z = p->R - pen0;              /* wheel center height at static (s = 0) */
-    y.s = 0; y.Xd = v; y.Zd = 0; y.sd = 0; y.om = -v / (p->R - pen0); /* pure rolling on compressed tire */
+    y.s = 0; y.xb = 0; y.xbd = 0; y.Xd = v; y.Zd = 0; y.sd = 0; y.om = -v / (p->R - pen0); /* pure rolling on compressed tire */
     double x_rec = rd->px[1] - 1.5 * p->R; /* record peaks only once the wheel is near the feature */
 
     /* settle check: static frame force should be (0, ms g) */
@@ -219,7 +230,7 @@ static Result run(const Params *p, const Road *rd, double v, double theta_deg, d
         double fbx, fbz, ftm, axb;
         deriv(&c, &y, &k1, &fbx, &fbz, &ftm, &axb);
         /* record */
-        int rec = (y.X + y.s * c.ux) > x_rec;
+        int rec = (y.X + y.xb + y.s * c.ux) > x_rec;
         double dfx = fbx, dfz = fbz - Fs_z;
         double mag = sqrt(dfx * dfx + dfz * dfz);
         if (rec) {
@@ -229,6 +240,7 @@ static Result run(const Params *p, const Road *rd, double v, double theta_deg, d
             if (ftm > res.peak_tire) res.peak_tire = ftm;
             if (-axb > res.peak_acc_x) res.peak_acc_x = -axb;
             if (y.s > res.max_s) res.max_s = y.s;
+            if (fabs(y.xb) > res.max_xb) res.max_xb = fabs(y.xb);
             if (y.s > p->s_j || y.s < -p->s_r) res.bottomed = 1;
         }
         if (verbose && ((long)(t / dt)) % 200 == 0)
@@ -244,8 +256,10 @@ static Result run(const Params *p, const Road *rd, double v, double theta_deg, d
         y.Zd += dt / 6 * (k1.Zd + 2 * k2.Zd + 2 * k3.Zd + k4.Zd);
         y.sd += dt / 6 * (k1.sd + 2 * k2.sd + 2 * k3.sd + k4.sd);
         y.om += dt / 6 * (k1.om + 2 * k2.om + 2 * k3.om + k4.om);
+        y.xb += dt / 6 * (k1.xb + 2 * k2.xb + 2 * k3.xb + k4.xb);
+        y.xbd += dt / 6 * (k1.xbd + 2 * k2.xbd + 2 * k3.xbd + k4.xbd);
         t += dt;
-        if (y.X + y.s * c.ux > x_end) break;
+        if (y.X + y.xb + y.s * c.ux > x_end) break;
     }
     res.v_exit = y.Xd;
     return res;
@@ -256,13 +270,17 @@ int main(int argc, char **argv)
     if (argc >= 3 && strcmp(argv[1], "sweep") == 0) {
         Params p = strcmp(argv[2], "rig") == 0 ? rig_params() : car_params();
         double dt = argc >= 4 ? atof(argv[3]) : 5e-6;
-        char road[16]; double depth, length, speed, theta;
-        printf("road,depth_m,length_m,speed_mps,theta_deg,peak_back_N,peak_res_N,peak_up_N,peak_tire_N,peak_decel_mps2,max_jounce_m,bottomed,v_exit\n");
-        while (scanf("%15s %lf %lf %lf %lf", road, &depth, &length, &speed, &theta) == 5) {
+        char line[256], road[16]; double depth, length, speed, theta, kb, cb;
+        printf("road,depth_m,length_m,speed_mps,theta_deg,kb_N_per_m,peak_back_N,peak_res_N,peak_up_N,peak_tire_N,peak_decel_mps2,max_jounce_m,bottomed,v_exit,max_bushing_m\n");
+        while (fgets(line, sizeof line, stdin)) {
+            kb = 0; cb = 0;
+            int nread = sscanf(line, "%15s %lf %lf %lf %lf %lf %lf", road, &depth, &length, &speed, &theta, &kb, &cb);
+            if (nread < 5) continue;
+            Params q = p; q.kb = kb; q.cb = cb;
             Road rd = make_road(road, depth, length);
-            Result r = run(&p, &rd, speed, theta, dt, 0);
-            printf("%s,%.4f,%.4f,%.3f,%.1f,%.2f,%.2f,%.2f,%.2f,%.3f,%.5f,%d,%.4f\n", road, depth, length, speed, theta,
-                   r.peak_back, r.peak_res, r.peak_up, r.peak_tire, r.peak_acc_x, r.max_s, r.bottomed, r.v_exit);
+            Result r = run(&q, &rd, speed, theta, dt, 0);
+            printf("%s,%.4f,%.4f,%.3f,%.1f,%.0f,%.2f,%.2f,%.2f,%.2f,%.3f,%.5f,%d,%.4f,%.5f\n", road, depth, length, speed, theta, kb,
+                   r.peak_back, r.peak_res, r.peak_up, r.peak_tire, r.peak_acc_x, r.max_s, r.bottomed, r.v_exit, r.max_xb);
             fflush(stdout);
         }
         return 0;
